@@ -1,0 +1,8 @@
+{
+  "name": "Rag-memory",
+  "version": "1.0.0",
+  "api": "rag-memory/1",
+  "default_port": 8765,
+  "launch_module": "rag_memory.launcher",
+  "description": "Primary standalone RAG-Memory implementation (Ollama embeddings, ChromaDB, REST + MCP)."
+}

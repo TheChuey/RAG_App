@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rag-memory"
+version = "1.0.0"
+description = "Standalone RAG knowledge base: named sources, Ollama embeddings, ChromaDB vectors, background folder scanner, REST + MCP daemon and a desktop manager."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "ollama>=0.4",
+    "chromadb>=1.0",
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "httpx>=0.27",
+    "mcp>=1.10",
+]
+
+[project.optional-dependencies]
+documents = ["docling>=1.0.0", "docling-slim[format-pdf-docling]>=1.0.0", "pymupdf>=1.24.0"]
+manager = ["keyring>=24"]
+test = ["pytest>=8"]
+
+[project.scripts]
+rag-memory = "rag_memory.launcher:main"
+
+[tool.setuptools]
+packages = ["rag_memory", "rag_memory.manager"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,20 @@
+# Private knowledge data and configuration: never commit.
+data/
+rag_config.json
+remote_access.json
+*.sqlite3
+*.sqlite3-*
+*.bak
+*.tmp
+logs/
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+venv/
+.venv/
+build/
+dist/

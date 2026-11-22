@@ -1,0 +1,12 @@
+{
+  "knowledge_bases": [
+    {
+      "id": "00000000000000000000000000000001",
+      "name": "Example notes",
+      "path": "D:\\Documents\\Notes",
+      "active": true,
+      "legacy_index": false
+    }
+  ],
+  "selected_knowledge_base": "00000000000000000000000000000001"
+}
