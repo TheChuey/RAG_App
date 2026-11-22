@@ -457,7 +457,12 @@ class ManagerApp(tk.Tk):
             parts.append(f"Selected: {entry['name']} — {status.get('label', 'checking…')}")
             if status.get("message"):
                 parts.append(status["message"])
-            remote = (status.get("health") or {}).get("remote_access") or {}
+            health = status.get("health") or {}
+            owners = health.get("owners") or []
+            if owners:
+                names = ", ".join(sorted({str(owner.get("name", "app")) for owner in owners}))
+                parts.append(f"Stops when {names} stops")
+            remote = health.get("remote_access") or {}
             parts.append("Remote access: " + ("on" if remote.get("enabled") else "off"))
         self.set_message("   ·   ".join(parts))
 
@@ -1171,8 +1176,21 @@ class SourceDialog(tk.Toplevel):
 
 
 def main() -> None:
-    app = ManagerApp()
-    app.mainloop()
+    # One manager window per user: a second launch (double-click, Novous's button) just says so.
+    from rag_memory.manager.registry import registry_path
+
+    lock = runtime.FileLock(registry_path().parent / "manager.lock")
+    if not lock.acquire():
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showinfo("RAG-Memory", "The RAG-Memory Manager is already open.", parent=root)
+        root.destroy()
+        return
+    try:
+        app = ManagerApp()
+        app.mainloop()
+    finally:
+        lock.release()
 
 
 if __name__ == "__main__":

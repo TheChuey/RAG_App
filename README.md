@@ -36,6 +36,19 @@ rag_manager.bat                          :: open the desktop manager (no Novous 
 so a second `serve` or `start` reports "already running" instead of starting a copy.
 Closing the manager window never stops the daemon.
 
+**Stopping with an app:** an app can register as the daemon's owner with
+`POST /api/rag/owner {"pid", "name", "grace_seconds"}`; Novous does this.
+
+- **When every owner process has been gone for its grace period** (default 20 s), the
+  daemon stops itself. A quick restart, such as Novous's auto-reload, re-registers in
+  time.
+- **Releasing:** `DELETE /api/rag/owner/{pid}` releases an owner.
+- **A daemon nobody registered for** runs until it is stopped.
+- **`/health` lists the owners**, and the manager's status bar shows "Stops when Novous
+  stops".
+- **Every way of stopping** (owner exit, `launcher stop`, the manager, Novous's Stop RAG)
+  pauses a running scan between files, and that scan resumes on the next start.
+
 Requirements:
 
 - Python 3.10 or later.
@@ -95,12 +108,23 @@ implementation's virtual environment. Every implementation must serve the same c
   files whose modified time or size changed.
 - **Supported files:**
   - As text: `.txt .md .markdown .rst .html .htm .csv .json .xml .yaml .yml .log .py .js .ts .css .toml .ini .sql .sh .ps1`.
-  - Through Docling: `.pdf .docx .pptx .odt`. PDFs with selectable text fall back to
+  - Through Docling: `.pdf .docx .pptx .odt .xlsx`. PDFs with selectable text fall back to
     PyMuPDF; `RAG_PDF_OCR=auto` retries scanned PDFs with OCR.
+  - Old Word files (`.doc`): converted to `.docx` by Microsoft Word, then parsed by Docling.
+    This needs Word on the RAG-Memory computer (and `pywin32`); each conversion runs in its own
+    process with a time limit (`RAG_WORD_TIMEOUT`, default 120 seconds). Without Word, `.doc`
+    files are reported as not indexed.
+  - Everything else is not indexed, but it is not hidden: see the folder report below.
   - Cloud placeholders: OneDrive and Google Drive files are downloaded with a timeout
     (`RAG_CLOUD_DOWNLOAD_TIMEOUT`).
   - Google-native files (`.gdoc` and similar) produce a warning.
 - **Chunking:** 1,400 characters with a 200-character overlap, preferring paragraph breaks.
+- **Folder report:** `GET /api/rag/coverage?base_id=` (client: `RagClient.coverage()`) lists
+  every file in a source's folder with its subfolder and a status: `indexed`, `no_text`,
+  `changed`, `pending`, `failed`, `skipped`, `unsupported`, `too_large`, `google_link`, `gone`
+  (indexed but no longer in the folder) or `added_text`, each with a reason. It only reads file
+  metadata, so cloud files are not downloaded. Failures and skips come from the source's last
+  finished scan, which is saved with the source.
 
 ## Storage (per home)
 

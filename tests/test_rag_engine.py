@@ -476,6 +476,157 @@ class TestRagService(unittest.TestCase):
         self.assertEqual(result["discovered"], 1)
         self.assertEqual(index_file.call_args.args[0].name, "notes.md")
 
+    def test_folder_coverage_shows_every_file_with_its_folder_and_status(self):
+        folder = self.temp_path / "coverage"
+        (folder / "week 1" / "deep").mkdir(parents=True)
+        (folder / ".git").mkdir()
+        (folder / ".git" / "config.md").write_text("not a document", encoding="utf-8")
+        (folder / "top.md").write_text("top", encoding="utf-8")
+        (folder / "week 1" / "kept.md").write_text("kept", encoding="utf-8")
+        (folder / "week 1" / "edited.md").write_text("before", encoding="utf-8")
+        (folder / "week 1" / "deep" / "gone.md").write_text("gone soon", encoding="utf-8")
+        (folder / "week 1" / "Budget.gsheet").write_text("{}", encoding="utf-8")
+        (folder / "week 1" / "photo.png").write_bytes(b"png")
+        (folder / "week 1" / "big.txt").write_text("x" * 50, encoding="utf-8")
+        embed = {"embeddings": [[0.1, 0.2]]}
+        with patch("rag_memory.logic_ragMemory.ollama.embed", return_value=embed), \
+                patch.object(indexer, "MAX_DOCUMENT_BYTES", 40), \
+                patch.object(indexer, "SCAN_FILE_DELAY_SECONDS", 0):
+            rag_memory.set_rag_folder(str(folder))
+            indexer.scan_knowledge_base()
+            rag_memory.add_text_document("Pasted note", "some knowledge")
+        # After the scan: one file edited, one deleted and one added.
+        (folder / "week 1" / "edited.md").write_text("after the edit", encoding="utf-8")
+        (folder / "week 1" / "deep" / "gone.md").unlink()
+        (folder / "week 1" / "deep" / "new.md").write_text("new", encoding="utf-8")
+
+        with patch.object(indexer, "MAX_DOCUMENT_BYTES", 40):
+            coverage = rag_memory.get_folder_coverage()
+
+        by_name = {item["name"]: item for item in coverage["files"]}
+        self.assertEqual({name: item["status"] for name, item in by_name.items()}, {
+            "top.md": "indexed", "kept.md": "indexed", "edited.md": "changed", "gone.md": "gone",
+            "new.md": "pending", "Budget.gsheet": "google_link", "photo.png": "unsupported",
+            "big.txt": "too_large", "Pasted note": "added_text",
+        })
+        self.assertEqual(by_name["top.md"]["folder"], "")
+        self.assertEqual(by_name["kept.md"]["folder"], "week 1")
+        self.assertEqual((by_name["new.md"]["folder"], by_name["new.md"]["relative"]),
+                         ("week 1/deep", "week 1/deep/new.md"))
+        self.assertEqual(by_name["gone.md"]["folder"], "week 1/deep")
+        self.assertEqual(by_name["kept.md"]["chunks"], 1)
+        self.assertIn("Images", by_name["photo.png"]["reason"])
+        self.assertIn("File > Download", by_name["Budget.gsheet"]["reason"])
+        self.assertTrue(coverage["folder_checked"])
+        self.assertFalse(coverage["truncated"])
+        self.assertEqual(coverage["counts"]["indexed"], 2)
+        self.assertIn(".xlsx", coverage["supported_types"])
+
+    def test_folder_coverage_explains_files_that_failed_in_the_last_scan(self):
+        folder = self.temp_path / "failing"
+        folder.mkdir()
+        (folder / "ok.md").write_text("fine", encoding="utf-8")
+        (folder / "broken.md").write_text("bad", encoding="utf-8")
+        real_index_file = indexer.index_file
+
+        def index_file(path, *args, **kwargs):
+            if path.name == "broken.md":
+                raise RuntimeError("parser exploded")
+            return real_index_file(path, *args, **kwargs)
+
+        with patch("rag_memory.logic_ragMemory.ollama.embed", return_value={"embeddings": [[0.1, 0.2]]}), \
+                patch.object(indexer, "SCAN_FILE_DELAY_SECONDS", 0), \
+                patch.object(indexer, "index_file", side_effect=index_file):
+            rag_memory.set_rag_folder(str(folder))
+            result = indexer.scan_knowledge_base()
+
+        self.assertEqual(len(result["errors"]), 1)
+        by_name = {item["name"]: item for item in rag_memory.get_folder_coverage()["files"]}
+        self.assertEqual(by_name["ok.md"]["status"], "indexed")
+        self.assertEqual(by_name["broken.md"]["status"], "failed")
+        self.assertIn("parser exploded", by_name["broken.md"]["reason"])
+
+    def test_folder_coverage_without_the_folder_lists_indexed_documents_only(self):
+        missing = self.temp_path / "unplugged"
+        rag_config._write_config({
+            "knowledge_bases": [{"id": "test", "name": "Test Knowledge", "path": str(missing),
+                                 "active": True, "legacy_index": True}],
+            "selected_knowledge_base": "test",
+        })
+        rag_database.replace_document((missing / "notes" / "a.md").as_posix(), 1, 5, "now", [])
+
+        coverage = rag_memory.get_folder_coverage()
+
+        self.assertFalse(coverage["folder_checked"])
+        [item] = coverage["files"]
+        self.assertEqual((item["status"], item["folder"], item["name"]), ("indexed", "notes", "a.md"))
+
+    def test_xlsx_is_indexed_and_doc_needs_microsoft_word(self):
+        folder = self.temp_path / "types"
+        folder.mkdir()
+        for name in ("sheet.xlsx", "old.doc", "old.xls"):
+            (folder / name).write_bytes(b"x")
+
+        with patch.object(logic_ragMemory, "word_available", return_value=True):
+            categories = {path.name: category for path, category, _ in indexer.walk_source(folder)}
+        self.assertEqual(categories, {"sheet.xlsx": "candidate", "old.doc": "candidate", "old.xls": "unsupported"})
+        self.assertIn("save it as .xlsx", indexer.unsupported_reason(".xls"))
+
+        with patch.object(logic_ragMemory, "word_available", return_value=False):
+            categories = {path.name: category for path, category, _ in indexer.walk_source(folder)}
+            self.assertEqual(categories["old.doc"], "unsupported")
+            self.assertIn("Microsoft Word", indexer.unsupported_reason(".doc"))
+            with self.assertRaisesRegex(ValueError, "Unsupported"):
+                indexer._document_text(folder / "old.doc", b"x")
+
+    def test_doc_conversion_through_word_reports_failures_clearly(self):
+        import subprocess
+
+        doc = self.temp_path / "old.doc"
+
+        def converted(command, **kwargs):
+            Path(command[-1]).write_bytes(b"DOCX")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with patch.object(logic_ragMemory, "word_available", return_value=True):
+            with patch("subprocess.run", side_effect=converted) as run:
+                self.assertEqual(indexer._word_to_docx(doc, b"DOC"), b"DOCX")
+            self.assertEqual(run.call_args.args[0][1:3], ["-m", "rag_memory.word_convert"])
+            self.assertEqual(run.call_args.kwargs["timeout"], indexer.WORD_TIMEOUT_SECONDS)
+            failed = subprocess.CompletedProcess([], 1, "", "com_error: The file appears to be corrupted.")
+            with patch("subprocess.run", return_value=failed):
+                with self.assertRaisesRegex(RuntimeError, "could not convert old.doc: com_error: The file appears"):
+                    indexer._word_to_docx(doc, b"DOC")
+            with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("word", 120)):
+                with self.assertRaisesRegex(RuntimeError, "did not convert old.doc within"):
+                    indexer._word_to_docx(doc, b"DOC")
+        with patch.object(logic_ragMemory, "word_available", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "Microsoft Word"):
+                indexer._word_to_docx(doc, b"DOC")
+
+    @unittest.skipUnless(os.environ.get("RAG_TEST_WORD") == "1", "set RAG_TEST_WORD=1 to run Microsoft Word")
+    def test_doc_text_is_read_through_microsoft_word(self):
+        import subprocess
+        import sys
+
+        doc = self.temp_path / "legacy.doc"
+        # Word is driven from a separate process here too, like the indexer does.
+        make_doc = (
+            "import sys, pythoncom, win32com.client\n"
+            "pythoncom.CoInitialize()\n"
+            "word = win32com.client.DispatchEx('Word.Application')\n"
+            "try:\n"
+            "    document = word.Documents.Add()\n"
+            "    document.Content.Text = 'Quarterly budget ratios for the legacy report.'\n"
+            "    document.SaveAs2(sys.argv[1], FileFormat=0)  # wdFormatDocument97 (.doc)\n"
+            "    document.Close(0)\n"
+            "finally:\n"
+            "    word.Quit(0)\n"
+        )
+        subprocess.run([sys.executable, "-c", make_doc, str(doc)], check=True, timeout=180)
+
+        self.assertIn("Quarterly budget ratios", indexer._document_text(doc))
+
     def test_scan_progress_reports_each_file_phase(self):
         folder = self.temp_path / "phases"
         folder.mkdir()

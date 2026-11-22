@@ -7,8 +7,16 @@
 * ``/health``     identity and status: name, version, instance_id, home, pid, port.
 * ``POST /api/rag/shutdown``  stop the daemon (local callers on the main port only).
 
+* ``POST /api/rag/owner``     an app (Novous) asks the daemon to stop when that app stops
+  (``DELETE /api/rag/owner/{pid}`` releases it). When every registered owner process has
+  been gone for its grace period (default 20 s, long enough to survive Novous's
+  auto-reload), the daemon stops by itself. A daemon nobody registered for runs until it
+  is stopped explicitly.
+
 The main port is always bound to 127.0.0.1. The optional ``remote_access`` module may add
 a second, token-protected port for a private tunnel; without it the daemon is local only.
+Every way of stopping pauses an active scan between files and marks it to resume on the
+next start.
 """
 
 from __future__ import annotations
@@ -18,6 +26,7 @@ import json
 import logging
 import os
 import threading
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -48,10 +57,40 @@ class DaemonState:
     started_at: str = field(default_factory=runtime.now_iso)
     servers: list[uvicorn.Server] = field(default_factory=list)
     remote: dict[str, Any] = field(default_factory=lambda: {"enabled": False})
+    owners: dict[int, dict[str, Any]] = field(default_factory=dict)
+    owner_grace: float = 20.0
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    exit_reason: str = ""
 
-    def request_exit(self) -> None:
+    def request_exit(self, reason: str = "") -> None:
+        self.exit_reason = self.exit_reason or reason
         for server in self.servers:
             server.should_exit = True
+
+
+def watch_owners(state: DaemonState, stop: threading.Event, interval: float = 2.0, alive=None) -> None:
+    """Stop the daemon once every registered owner process has been gone for the grace period.
+
+    Owners that release themselves (DELETE) never start the countdown; only a registered
+    process that disappears does. A new registration during the countdown cancels it, which
+    is how Novous's auto-reload (old worker exits, new worker registers) keeps RAG running.
+    """
+    alive = alive or runtime.pid_alive
+    lost_since: float | None = None
+    while not stop.wait(interval):
+        with state.lock:
+            for pid in [pid for pid in state.owners if not alive(pid)]:
+                LOGGER.info("Owner %s (pid %s) has exited.", state.owners[pid].get("name"), pid)
+                state.owners.pop(pid)
+                lost_since = lost_since or time.monotonic()
+            has_owner = bool(state.owners)
+            grace = state.owner_grace
+        if has_owner:
+            lost_since = None
+        elif lost_since is not None and time.monotonic() - lost_since >= grace:
+            LOGGER.info("No owner came back within %.0f s; stopping RAG-Memory.", grace)
+            state.request_exit("owner exited")
+            return
 
 
 def _scanner_running(service: RagMemoryService) -> bool:
@@ -78,6 +117,8 @@ def build_app(service: RagMemoryService, state: DaemonState, extra_allowed_hosts
 
     @app.get("/health")
     def get_health() -> dict[str, Any]:
+        with state.lock:
+            owners = [dict(owner) for owner in state.owners.values()]
         return {
             "status": "ok",
             "name": state.name,
@@ -90,18 +131,51 @@ def build_app(service: RagMemoryService, state: DaemonState, extra_allowed_hosts
             "started_at": state.started_at,
             "scanner_running": _scanner_running(service),
             "remote_access": state.remote,
+            "owners": owners,
         }
 
-    @app.post("/api/rag/shutdown")
-    def post_shutdown(request: Request) -> dict[str, Any]:
+    def require_local(request: Request, action: str) -> None:
         client_host = request.client.host if request.client else ""
         server_port = (request.scope.get("server") or ("", 0))[1]
         if client_host not in runtime.LOCAL_HOSTS or server_port != state.port:
-            raise HTTPException(status_code=403, detail="Shutdown is only accepted from this computer.",
+            raise HTTPException(status_code=403, detail=f"{action} is only accepted from this computer.",
                                 headers={"X-Rag-Error": "PermissionError"})
-        service.scanner.stop_scanner()
-        threading.Timer(0.3, state.request_exit).start()
+
+    @app.post("/api/rag/shutdown")
+    def post_shutdown(request: Request) -> dict[str, Any]:
+        require_local(request, "Shutdown")
+        threading.Timer(0.3, state.request_exit, args=("shutdown requested",)).start()
         return {"stopping": True, "pid": os.getpid()}
+
+    @app.post("/api/rag/owner")
+    def post_owner(payload: dict, request: Request) -> dict[str, Any]:
+        """Stop this daemon when process ``pid`` (an app such as Novous) has exited."""
+        require_local(request, "Registering an owner")
+        try:
+            pid = int(payload.get("pid") or 0)
+            grace = min(max(float(payload.get("grace_seconds") or 20), 5.0), 600.0)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="pid and grace_seconds must be numbers.",
+                                headers={"X-Rag-Error": "ValueError"}) from exc
+        if not runtime.pid_alive(pid):
+            raise HTTPException(status_code=400, detail=f"Process {pid} is not running.",
+                                headers={"X-Rag-Error": "ValueError"})
+        with state.lock:
+            state.owners[pid] = {"pid": pid, "name": str(payload.get("name") or "app")[:60],
+                                 "since": runtime.now_iso()}
+            state.owner_grace = grace
+            owners = [dict(owner) for owner in state.owners.values()]
+        LOGGER.info("RAG-Memory will stop %.0f s after %s (pid %s) exits.", grace, owners[-1]["name"], pid)
+        return {"owners": owners, "grace_seconds": grace}
+
+    @app.delete("/api/rag/owner/{pid}")
+    def delete_owner(pid: int, request: Request) -> dict[str, Any]:
+        """Release: the daemon keeps running after this process exits."""
+        require_local(request, "Releasing an owner")
+        with state.lock:
+            removed = state.owners.pop(pid, None)
+            owners = [dict(owner) for owner in state.owners.values()]
+        return {"released": bool(removed), "owners": owners}
 
     return app
 
@@ -169,11 +243,22 @@ def run(home: str | Path, port: int | None = None, scan: bool = True, log_level:
         _write_daemon_info(state)
         if scan:
             service.start_document_scanner()
+        watchdog_stop = threading.Event()
+        threading.Thread(target=watch_owners, args=(state, watchdog_stop), name="rag-owner-watchdog",
+                         daemon=True).start()
         LOGGER.info("RAG-Memory %s serving %s on http://127.0.0.1:%d (instance %s)",
                     __version__, home, port, state.instance_id)
         try:
             asyncio.run(_serve_all(servers))
         finally:
+            watchdog_stop.set()
+            LOGGER.info("RAG-Memory stopping (%s).", state.exit_reason or "interrupted")
+            try:
+                job = service.scanner.prepare_for_shutdown()
+                if job.get("resume_at") and job.get("status") == "paused":
+                    LOGGER.info("Paused the scan of %s; it resumes on the next start.", job.get("base_name"))
+            except Exception:  # Never block shutdown on the scan job.
+                LOGGER.exception("Could not pause the running scan before stopping.")
             service.scanner.stop_scanner()
             _clear_daemon_info(home)
         return 0

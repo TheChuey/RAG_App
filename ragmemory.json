@@ -4,5 +4,6 @@
   "api": "rag-memory/1",
   "default_port": 8765,
   "launch_module": "rag_memory.launcher",
+  "manager_script": "rag_manager.pyw",
   "description": "Primary standalone RAG-Memory implementation (Ollama embeddings, ChromaDB, REST + MCP)."
 }

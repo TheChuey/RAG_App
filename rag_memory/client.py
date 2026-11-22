@@ -76,6 +76,10 @@ class RagClient:
     def documents(self, base_id: str | None = None) -> list[dict]:
         return self.request("GET", "/api/rag/documents/list", params=_params(base_id=base_id))["documents"]
 
+    def coverage(self, base_id: str | None = None) -> dict:
+        """Every file in the source folder beside the index, with a status and reason per file."""
+        return self.request("GET", "/api/rag/coverage", params=_params(base_id=base_id))
+
     def read_document(self, path: str, base_id: str | None = None, include_embeddings: bool = False) -> dict:
         params = _params(path=path, base_id=base_id, include_embeddings=str(include_embeddings).lower())
         return self.request("GET", "/api/rag/documents/read", params=params)

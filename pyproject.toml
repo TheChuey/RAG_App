@@ -18,7 +18,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-documents = ["docling>=1.0.0", "docling-slim[format-pdf-docling]>=1.0.0", "pymupdf>=1.24.0"]
+documents = [
+    "docling>=1.0.0", "docling-slim[format-pdf-docling]>=1.0.0", "pymupdf>=1.24.0",
+    # .doc files are converted through Microsoft Word on Windows.
+    "pywin32>=306; sys_platform == 'win32'",
+]
 manager = ["keyring>=24"]
 test = ["pytest>=8"]
 

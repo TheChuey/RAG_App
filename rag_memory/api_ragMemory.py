@@ -61,6 +61,15 @@ def api_list_rag_document_records(base_id: str | None = None):
         raise _fail(404, exc) from exc
 
 
+@router.get("/api/rag/coverage")
+def api_rag_folder_coverage(base_id: str | None = None):
+    """Every file in the source folder beside the index: indexed, or missed and why."""
+    try:
+        return get_service().get_folder_coverage(base_id)
+    except ValueError as exc:
+        raise _fail(404, exc) from exc
+
+
 @router.get("/api/rag/documents/read")
 def api_read_rag_document(path: str, base_id: str | None = None, include_embeddings: bool = True):
     """Indexed metadata plus ``chunks_data`` of one document."""

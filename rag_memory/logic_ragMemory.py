@@ -79,6 +79,21 @@ def _volume_label(anchor: str) -> str:
     return label.value
 
 
+@lru_cache(maxsize=1)
+def word_available() -> bool:
+    """Microsoft Word can be automated here (Windows, Word installed, pywin32 importable): .doc files can be read."""
+    if os.name != "nt":
+        return False
+    import importlib.util
+    import winreg
+
+    try:
+        winreg.CloseKey(winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, "Word.Application"))
+    except OSError:
+        return False
+    return importlib.util.find_spec("win32com") is not None
+
+
 class _ScanStopped(Exception):
     pass
 
@@ -796,7 +811,19 @@ class DocumentIndexer:
         ".json", ".xml", ".yaml", ".yml", ".log",
         ".py", ".js", ".ts", ".css", ".toml", ".ini", ".sql", ".sh", ".ps1",
     }
-    DOCLING_EXTENSIONS = {".pdf", ".docx", ".pptx", ".odt"}
+    DOCLING_EXTENSIONS = {".pdf", ".docx", ".pptx", ".odt", ".xlsx"}
+    # Old-format Word files: converted to .docx through Microsoft Word, then parsed like .docx.
+    WORD_EXTENSIONS = {".doc"}
+    WORD_TIMEOUT_SECONDS = max(10.0, float(_env("WORD_TIMEOUT", "120")))
+    # Errors and skipped files of a source's last finished scan, kept with the source.
+    ISSUES_META_KEY = "scan_issues"
+    UNSUPPORTED_TIPS = {
+        ".doc": "Old Word format: install Microsoft Word on the RAG-Memory computer, or save it as .docx or .pdf.",
+        ".xls": "Old Excel format: save it as .xlsx.",
+        ".ppt": "Old PowerPoint format: save it as .pptx.",
+        ".rtf": "Save it as .docx or .pdf.",
+    }
+    IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp", ".heic", ".svg"}
     # OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS: OneDrive/cloud files not on disk yet.
     CLOUD_PLACEHOLDER_ATTRIBUTES = 0x1000 | 0x40000 | 0x400000
     # HIDDEN | SYSTEM: desktop.ini, Thumbs.db and similar files are not documents.
@@ -827,6 +854,46 @@ class DocumentIndexer:
         self.scan_lock = threading.RLock()
         # Set when the background scanner stops; also interrupts per-file throttling.
         self.stop_event = threading.Event()
+
+    def supported_extensions(self) -> set[str]:
+        """File types this computer can index (.doc only when Microsoft Word can be automated)."""
+        word = self.WORD_EXTENSIONS if word_available() else set()
+        return self.TEXT_EXTENSIONS | self.DOCLING_EXTENSIONS | word
+
+    def unsupported_reason(self, suffix: str) -> str:
+        """Why a file type is not indexed, and what to do about it."""
+        suffix = suffix.lower()
+        if suffix in self.UNSUPPORTED_TIPS:
+            return f"{suffix} files are not indexed. {self.UNSUPPORTED_TIPS[suffix]}"
+        if suffix in self.IMAGE_EXTENSIONS:
+            return "Images are not indexed."
+        if not suffix:
+            return "Files without an extension are not indexed."
+        return f"{suffix} files are not indexed."
+
+    def walk_source(self, root: Path) -> Iterator[tuple[Path, str, os.stat_result]]:
+        """Every file under ``root`` that the scanner considers, with its category and stat.
+
+        Categories: ``candidate`` (gets indexed), ``too_large``, ``google_link`` and ``unsupported``.
+        Symbolic links, dot-folders and hidden/system files (desktop.ini, Thumbs.db) are left out.
+        Only ``stat`` is used, so cloud placeholder files are not downloaded.
+        """
+        supported = self.supported_extensions()
+        for path in root.rglob("*"):
+            if not path.is_file() or path.is_symlink() or any(part.startswith(".") for part in path.relative_to(root).parts):
+                continue
+            stat = path.stat()
+            if getattr(stat, "st_file_attributes", 0) & self.HIDDEN_ATTRIBUTES:
+                continue
+            suffix = path.suffix.lower()
+            if suffix in self.GOOGLE_NATIVE_EXTENSIONS:
+                yield path, "google_link", stat
+            elif suffix not in supported:
+                yield path, "unsupported", stat
+            elif stat.st_size > self.MAX_DOCUMENT_BYTES:
+                yield path, "too_large", stat
+            else:
+                yield path, "candidate", stat
 
     def _is_cloud_placeholder(self, path: Path) -> bool:
         return bool(getattr(path.stat(), "st_file_attributes", 0) & self.CLOUD_PLACEHOLDER_ATTRIBUTES)
@@ -901,14 +968,49 @@ class DocumentIndexer:
     def _has_text(markdown: str) -> bool:
         return bool(re.sub(r"<!--.*?-->", "", markdown, flags=re.S).strip())
 
+    def _word_to_docx(self, path: Path, data: bytes, phase=None) -> bytes:
+        """Convert an old-format .doc to .docx with Microsoft Word, in a helper process with a time limit."""
+        import subprocess
+        import sys
+
+        if not word_available():
+            raise RuntimeError(self.unsupported_reason(path.suffix))
+        if phase:
+            phase("converting with Word")
+        with tempfile.TemporaryDirectory(prefix="rag-word-") as folder:
+            source = Path(folder) / f"source{path.suffix.lower()}"
+            target = Path(folder) / "converted.docx"
+            source.write_bytes(data)
+            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            try:
+                result = subprocess.run(
+                    [sys.executable, "-m", "rag_memory.word_convert", str(source), str(target)],
+                    capture_output=True, text=True, timeout=self.WORD_TIMEOUT_SECONDS, creationflags=flags,
+                    cwd=str(Path(__file__).resolve().parent.parent),
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    f"Microsoft Word did not convert {path.name} within {self.WORD_TIMEOUT_SECONDS:g} seconds. "
+                    "Open it in Word to check for a prompt, or save it as .docx."
+                ) from exc
+            if result.returncode != 0 or not target.is_file():
+                detail = (result.stderr or result.stdout or "").strip().splitlines()
+                raise RuntimeError(
+                    f"Microsoft Word could not convert {path.name}: {detail[-1] if detail else 'no details'}"
+                )
+            return target.read_bytes()
+
     def _document_text(self, path: Path, data: bytes | None = None, phase=None) -> str:
         suffix = path.suffix.lower()
-        if suffix not in self.TEXT_EXTENSIONS | self.DOCLING_EXTENSIONS:
+        if suffix not in self.supported_extensions():
             raise ValueError(f"Unsupported knowledge-base file type: {path.suffix or '(no extension)'}")
         if data is None:
             data = self._read_source(path, phase)
         if suffix in self.TEXT_EXTENSIONS:
             return data.decode("utf-8", errors="replace")
+        if suffix in self.WORD_EXTENSIONS:
+            data = self._word_to_docx(path, data, phase)
+            path, suffix = path.with_suffix(".docx"), ".docx"
         if phase:
             phase("parsing")
         try:
@@ -919,7 +1021,7 @@ class DocumentIndexer:
                     if suffix == ".pdf":
                         return self._pdf_text_fallback(path, exc, data)
                     raise RuntimeError(
-                        "Docling is required to index PDF, DOCX, PPTX, and ODT files."
+                        "Docling is required to index PDF, DOCX, DOC, PPTX, XLSX, and ODT files."
                     ) from exc
             text = self._convert(self._doc_converter, path, data)
             if suffix == ".pdf" and self.PDF_OCR == "auto" and not self._has_text(text):
@@ -1072,24 +1174,17 @@ class DocumentIndexer:
         files = []
         skipped = []
         google_native = []
-        for path in root.rglob("*"):
-            if not path.is_file() or path.is_symlink() or any(part.startswith(".") for part in path.relative_to(root).parts):
-                continue
-            if getattr(path.stat(), "st_file_attributes", 0) & self.HIDDEN_ATTRIBUTES:
-                continue
-            if path.suffix.lower() in self.GOOGLE_NATIVE_EXTENSIONS:
+        for path, category, _stat in self.walk_source(root):
+            if category == "google_link":
                 google_native.append(path.resolve().as_posix())
-                continue
-            if path.suffix.lower() not in self.TEXT_EXTENSIONS | self.DOCLING_EXTENSIONS:
-                continue
-            if path.stat().st_size > self.MAX_DOCUMENT_BYTES:
+            elif category == "too_large":
                 skipped.append({
                     "path": path.resolve().as_posix(),
                     "status": "skipped",
                     "error": f"Document exceeds the {self.MAX_DOCUMENT_BYTES}-byte indexing limit.",
                 })
-                continue
-            files.append(path)
+            elif category == "candidate":
+                files.append(path)
 
         warnings = []
         if google_native:
@@ -1146,14 +1241,20 @@ class DocumentIndexer:
             pause_point()
         keep = {path.resolve().as_posix() for path in files}
         stale = self.database.delete_documents_under(root.as_posix(), keep)
+        errors = [result for result in results if result["status"] == "error"]
         # Kept with the source so its views can show them after other sources are scanned.
         self.database.set_meta(self.WARNINGS_META_KEY, json.dumps(warnings))
+        self.database.set_meta(self.ISSUES_META_KEY, json.dumps({
+            "errors": errors,
+            "skipped": skipped,
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+        }))
         return {
             "folder": str(root),
             "discovered": len(files),
             "indexed": sum(result["status"] == "indexed" for result in results),
             "unchanged": sum(result["status"] == "unchanged" for result in results),
-            "errors": [result for result in results if result["status"] == "error"],
+            "errors": errors,
             "skipped": skipped,
             "warnings": warnings,
             "removed": removed + stale,
@@ -1537,6 +1638,25 @@ class DocumentScannerService:
     def stop_scanner(self) -> None:
         self.indexer.stop_event.set()
 
+    def prepare_for_shutdown(self, timeout: float = 15.0) -> dict:
+        """Before the service stops: pause an active scan between files and mark it to resume.
+
+        The job is left ``paused`` with ``resume_at`` set to now, so the scanner loop resumes
+        it as soon as the service starts again (unchanged files are skipped). Without this, an
+        interrupted scan comes back paused with no resume time and blocks automatic indexing.
+        A scan the user paused on purpose (no active job) is left exactly as it is.
+        """
+        if self.get_scan_job().get("status") not in {"running", "queued", "pausing", "awaiting_decision"}:
+            return self.get_scan_job()
+        self.pause_scan_job()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.get_scan_job().get("status") not in {"running", "queued", "pausing"}:
+                break
+            time.sleep(0.2)
+        self._update_job(resume_at=datetime.now(timezone.utc).isoformat())
+        return self.get_scan_job()
+
 
 class RagMemoryService:
     """Public facade over the knowledge base used by routers, tools and orchestration."""
@@ -1624,6 +1744,117 @@ class RagMemoryService:
             types[kind] = types.get(kind, 0) + 1
             documents.append({**item, "type": kind, "name": item["path"] if manual else Path(item["path"]).name})
         return {**status, "types": types, "files": documents}
+
+    COVERAGE_LIMIT = 20_000
+    COVERAGE_REASONS = {
+        "no_text": "Indexed, but no text could be read from it (for example a scan with no text layer).",
+        "changed": "Changed since it was indexed: it is indexed again on the next scan.",
+        "pending": "Not indexed yet: it is indexed on the next scan.",
+        "google_link": "Google Docs link: its content is only on Google's servers. In Google Drive choose "
+                       "File > Download (.docx or .pdf) and save the download into this folder.",
+        "gone": "No longer in the folder: it is removed from the index on the next scan.",
+    }
+
+    def get_folder_coverage(self, base_id: str | None = None) -> dict[str, Any]:
+        """Every file in a source's folder beside its index: what was indexed, and what was missed and why.
+
+        The folder is walked with the scanner's own rules using only ``stat``, so cloud files are not
+        downloaded. Indexed documents that are not in the folder (pasted text, deleted files) are listed too.
+        """
+        status = self.get_rag_status(base_id)
+        with self.config.database_context(status["base_id"]):
+            self.database.initialize()
+            indexed = {item["path"]: item for item in self.database.list_documents()}
+            try:
+                issues = json.loads(self.database.get_meta(self.indexer.ISSUES_META_KEY) or "{}")
+            except json.JSONDecodeError:
+                issues = {}
+        problems: dict[str, tuple[str, str]] = {}
+        for kind, state in (("skipped", "skipped"), ("errors", "failed")):
+            for item in (issues.get(kind) or []) if isinstance(issues, dict) else []:
+                if isinstance(item, dict) and item.get("path"):
+                    problems[str(item["path"])] = (state, str(item.get("error") or "no details"))
+
+        root = Path(status["path"])
+        root_key = root.resolve().as_posix().rstrip("/") if status["exists"] else root.as_posix().rstrip("/")
+        files: list[dict[str, Any]] = []
+        folder_checked = bool(status["exists"])
+        truncated = False
+        if folder_checked:
+            for path, category, stat in self.indexer.walk_source(root):
+                if len(files) >= self.COVERAGE_LIMIT:
+                    truncated = True
+                    break
+                key = path.resolve().as_posix()
+                document = indexed.pop(key, None)
+                if category == "candidate":
+                    changed = document is not None and (
+                        document["modified_ns"] != stat.st_mtime_ns or document["size_bytes"] != stat.st_size
+                    )
+                    if (document is None or changed) and key in problems:
+                        state, error = problems[key]
+                        reason = f"{'Failed' if state == 'failed' else 'Skipped'} in the last scan: {error}"
+                    elif document is None:
+                        state, reason = "pending", self.COVERAGE_REASONS["pending"]
+                    elif changed:
+                        state, reason = "changed", self.COVERAGE_REASONS["changed"]
+                    elif not document["chunks"]:
+                        state, reason = "no_text", self.COVERAGE_REASONS["no_text"]
+                    else:
+                        state, reason = "indexed", ""
+                elif category == "unsupported":
+                    state, reason = "unsupported", self.indexer.unsupported_reason(path.suffix)
+                elif category == "too_large":
+                    state = "too_large"
+                    reason = f"Larger than the {self.indexer.MAX_DOCUMENT_BYTES // 1_000_000} MB indexing limit."
+                else:
+                    state, reason = category, self.COVERAGE_REASONS[category]
+                files.append(self._coverage_entry(root_key, key, state, reason, document, stat.st_size))
+        for key, document in indexed.items():
+            if key.startswith(self.indexer.MANUAL_PREFIX):
+                state, reason = "added_text", ""
+            elif folder_checked and not truncated:
+                state, reason = "gone", self.COVERAGE_REASONS["gone"]
+            else:
+                state, reason = "indexed", ""  # The folder could not be checked.
+            files.append(self._coverage_entry(root_key, key, state, reason, document, document["size_bytes"]))
+
+        counts: dict[str, int] = {}
+        for item in files:
+            counts[item["status"]] = counts.get(item["status"], 0) + 1
+        files.sort(key=lambda item: (item["folder"].casefold(), item["name"].casefold()))
+        return {
+            **status,
+            "folder_checked": folder_checked,
+            "truncated": truncated,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "supported_types": sorted(self.indexer.supported_extensions()),
+            "counts": counts,
+            "files": files,
+        }
+
+    def _coverage_entry(self,
+        root_key: str, key: str, state: str, reason: str, document: dict | None, size: int
+    ) -> dict[str, Any]:
+        if key.startswith(self.indexer.MANUAL_PREFIX):
+            relative, kind = key[len(self.indexer.MANUAL_PREFIX):], "manual"
+        else:
+            inside = key.casefold().startswith(root_key.casefold() + "/")
+            relative = key[len(root_key) + 1:] if inside else key
+            kind = Path(key).suffix.lower().lstrip(".") or "none"
+        folder, _, name = relative.rpartition("/") if kind != "manual" else ("", "", relative)
+        return {
+            "path": key,
+            "relative": relative,
+            "folder": folder,
+            "name": name,
+            "type": kind,
+            "size_bytes": size,
+            "chunks": int(document["chunks"]) if document else 0,
+            "indexed_at": document["indexed_at"] if document else None,
+            "status": state,
+            "reason": reason,
+        }
 
     def add_text_document(self, title: str, text: str, base_id: str | None = None) -> dict:
         """Embed pasted text into the vector database."""

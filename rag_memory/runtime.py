@@ -83,14 +83,14 @@ def daemon_info(home: str | Path) -> dict[str, Any]:
         return {}
 
 
-class HomeLock:
-    """Exclusive, non-blocking lock on ``<home>/data/daemon.lock`` held for the process lifetime.
+class FileLock:
+    """Exclusive, non-blocking OS lock on one file, held for the process lifetime.
 
     The OS releases it if the process dies, so a crash never leaves a stale lock.
     """
 
-    def __init__(self, home: str | Path, name: str = "daemon.lock"):
-        self.path = data_dir(home) / name
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
         self._handle = None
 
     def acquire(self) -> bool:
@@ -136,6 +136,38 @@ class HomeLock:
             self._handle.close()
         finally:
             self._handle = None
+
+
+class HomeLock(FileLock):
+    """The lock on ``<home>/data/daemon.lock``: exactly one process may own a home."""
+
+    def __init__(self, home: str | Path, name: str = "daemon.lock"):
+        super().__init__(data_dir(home) / name)
+
+
+def pid_alive(pid: int) -> bool:
+    """Whether a process with this id is still running (no extra dependencies)."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def port_free(port: int, host: str = "127.0.0.1") -> bool:
