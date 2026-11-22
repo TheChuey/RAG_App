@@ -808,7 +808,7 @@ class ManagerApp(tk.Tk):
         self.scan_job = job or {}
         for name, var in self.scan_vars.items():
             value = self.scan_job.get(name, "")
-            if name in {"errors", "skipped"}:
+            if name in {"errors", "skipped", "removed"}:
                 value = _count(value)
             var.set("" if value is None else str(value))
         discovered = max(_count(self.scan_job.get("discovered")), 1)
